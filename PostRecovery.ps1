@@ -1,4 +1,4 @@
-param([int[]]$Steps)
+param([int[]]$Steps, [switch]$FromBat)
 
 $ErrorActionPreference = 'Continue'
 $script:Results = New-Object System.Collections.ArrayList
@@ -430,7 +430,7 @@ function Step8 {
 # ---------------------------------------------------------------- 9
 function Step9 {
     Title "9. Clear usage history"
-    Write-Host "  Will clear: Chrome/Edge browsing + download history, Explorer search/Run history, recent files, Recycle Bin."
+    Write-Host "  Will clear: Chrome/Edge browsing + download history, Notepad history, Explorer search/Run history, recent files, Recycle Bin."
     Write-Host "  Bookmarks/passwords and downloaded files are kept (unless you choose otherwise below). Cannot be undone." -ForegroundColor Yellow
     if (-not (Confirm-Yes "Clear now?")) { Add-Result 9 'INFO' 'History clearing skipped'; return }
 
@@ -463,6 +463,27 @@ function Step9 {
     }
     Remove-Item "$env:APPDATA\Microsoft\Windows\Recent\*" -Recurse -Force -ErrorAction SilentlyContinue
     Add-Result 9 'OK' 'Explorer search / Run history and recent files cleared'
+
+    # Notepad history
+    $np = Get-Process notepad -ErrorAction SilentlyContinue
+    if ($np) {
+        if (Confirm-Yes "Notepad is running. Close it now (unsaved text will be lost)?") { $np | Stop-Process -Force; Start-Sleep -Seconds 1 }
+        else { Write-Host "     (Notepad session files may fail to delete while it is running)" -ForegroundColor Gray }
+    }
+    $npRoot = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe\LocalState'
+    $npCleared = 0
+    foreach ($sub in 'TabState', 'WindowState') {
+        $d = Join-Path $npRoot $sub
+        if (Test-Path $d) {
+            Get-ChildItem $d -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop; $npCleared++ } catch { }
+            }
+        }
+    }
+    foreach ($k in 'Explorer\ComDlg32\OpenSavePidlMRU', 'Explorer\ComDlg32\LastVisitedPidlMRU', 'Explorer\RecentDocs') {
+        Remove-Item "HKCU:\Software\Microsoft\Windows\CurrentVersion\$k" -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Add-Result 9 'OK' "Notepad history cleared (saved tab/session items: $npCleared; Open/Save dialog and recent-document history)"
 
     try { Clear-RecycleBin -Force -ErrorAction Stop; Add-Result 9 'OK' 'Recycle Bin emptied' }
     catch { Add-Result 9 'INFO' 'Recycle Bin already empty or could not be emptied' }
@@ -515,7 +536,8 @@ $script:Results | ForEach-Object {
 try {
     $inv  = [Globalization.CultureInfo]::InvariantCulture
     $now  = Get-Date
-    $dir  = if ($PSScriptRoot) { $PSScriptRoot } else { $env:TEMP }
+    $dir  = [Environment]::GetFolderPath('Desktop')
+    if (-not $dir -or -not (Test-Path $dir)) { $dir = $env:TEMP }
     $file = Join-Path $dir ("PostRecovery_Report_{0}_{1}.txt" -f $env:COMPUTERNAME, $now.ToString('yyyy-MM-dd_HH-mm', $inv))
 
     $lines = @()
@@ -529,4 +551,48 @@ try {
     Write-Host ""; Write-Host "Report saved to: $file" -ForegroundColor Gray
 } catch { }
 
-if ($script:NeedRestart -and (Confirm-Yes "Changes require a restart. Restart now?")) { Restart-Computer -Force }
+# ---------------------------------------------------------------- cleanup / restart
+if (-not $FromBat) {
+    if ($script:NeedRestart -and (Confirm-Yes "Changes require a restart. Restart now?")) { Restart-Computer -Force }
+    return
+}
+
+$wantRestart = $false
+if ($script:NeedRestart) { $wantRestart = Confirm-Yes "Changes require a restart. Restart automatically after cleanup?" }
+
+$exitCode = 0
+if ($PSScriptRoot) {
+    Title "Cleanup (delete this program)"
+    $dirFull = $PSScriptRoot.TrimEnd('\')
+    $od = $env:OneDrive
+    $prot = @($env:USERPROFILE, [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments'),
+              (Join-Path $env:USERPROFILE 'Downloads'), $env:WINDIR, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:TEMP, $od) | Where-Object { $_ }
+    if ($od) { $prot += (Join-Path $od 'Desktop'); $prot += (Join-Path $od 'Documents') }
+    $isProtected = ($dirFull.Length -le 3) -or [bool]($prot | Where-Object { $_.TrimEnd('\') -ieq $dirFull })
+    $known  = 'PostRecovery.bat', 'PostRecovery.ps1', 'README.md'
+    $others = @(Get-ChildItem -LiteralPath $PSScriptRoot -Force -ErrorAction SilentlyContinue | Where-Object { $known -notcontains $_.Name })
+    $zips   = @(Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE 'Downloads') -Filter 'PostRecovery*.zip' -ErrorAction SilentlyContinue)
+
+    $deleteFolder = $true
+    if ($isProtected) {
+        $deleteFolder = $false
+        Write-Host "  This folder is a protected location, so only the program files will be deleted, not the folder." -ForegroundColor Yellow
+    } elseif ($others.Count -gt 0) {
+        $deleteFolder = $false
+        Write-Host ("  The folder also contains other files ({0}), so only the program files will be deleted, not the folder." -f (($others | Select-Object -First 3 | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
+    }
+    if ($deleteFolder) { Write-Host "  Will permanently delete the folder: $dirFull" }
+    else { Write-Host "  Will permanently delete: PostRecovery.bat, PostRecovery.ps1, README.md in $dirFull" }
+    foreach ($z in $zips) { Write-Host ("  Will also delete the download: " + $z.FullName) }
+    Write-Host "  Deleted files do NOT go to the Recycle Bin, and the Recycle Bin will be emptied. The report on the Desktop is kept." -ForegroundColor Yellow
+
+    if (Confirm-Yes "Delete this program permanently now?") {
+        foreach ($z in $zips) { Remove-Item -LiteralPath $z.FullName -Force -ErrorAction SilentlyContinue }
+        $exitCode = if ($deleteFolder) { 42 } else { 41 }
+        if ($wantRestart) { $exitCode += 10 }
+        Write-Host "  Deleting... this window will close." -ForegroundColor Gray
+    }
+}
+if ($exitCode -eq 0 -and $wantRestart) { $exitCode = 10 }
+exit $exitCode
+
